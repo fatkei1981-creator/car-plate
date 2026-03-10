@@ -1,0 +1,288 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { Mic, MicOff, ShieldCheck, ShieldAlert, Volume2, Database, Info, RefreshCw, FileText } from 'lucide-react';
+
+// --- Firebase 配置 (僅用於身份驗證，資料來源改為 Google 試算表) ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+
+// 替換成你的 Google 試算表發佈連結 (格式必須是 CSV)
+const SPREADSHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQV-najIami6USTFBzxSpJ7jrxwRGoD4SdNimU4BgHjobS9GwYA-JlNXmVabaWVzBmRezYWrUDqYi4e/pub?output=csv";
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [plates, setPlates] = useState([]);
+  const [isListening, setIsListening] = useState(false);
+  const [transcript, setTranscript] = useState('');
+  const [recognizedPlate, setRecognizedPlate] = useState('');
+  const [matchData, setMatchData] = useState(null); // 存儲匹配到的完整對象 { number, note }
+  const [view, setView] = useState('scanner'); 
+  const [error, setError] = useState('');
+  const [isDbLoading, setIsDbLoading] = useState(false);
+
+  const recognitionRef = useRef(null);
+  const platesRef = useRef([]); 
+  const lastResultRef = useRef('');
+
+  // 強力正規化
+  const strictNormalize = (text) => {
+    if (!text) return '';
+    return text.toString()
+      .replace(/\s+/g, '')
+      .replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '')
+      .toUpperCase()
+      .trim();
+  };
+
+  const convertChineseNumerals = (text) => {
+    const map = {
+      '零': '0', '一': '1', '二': '2', '三': '3', '四': '4',
+      '五': '5', '六': '6', '七': '7', '八': '8', '九': '9'
+    };
+    return text.split('').map(char => map[char] || char).join('');
+  };
+
+  // 從 Google 試算表獲取資料
+  const fetchSheetData = async () => {
+    setIsDbLoading(true);
+    setError('');
+    try {
+      // 加上 timestamp 避免瀏覽器緩存
+      const response = await fetch(`${SPREADSHEET_CSV_URL}&t=${Date.now()}`);
+      if (!response.ok) throw new Error("無法讀取試算表，請檢查發佈設定");
+      
+      const csvText = await response.text();
+      const rows = csvText.split('\n').slice(1); // 移除標題列
+      
+      const parsedData = rows.map(row => {
+        // 處理 CSV 逗號分隔，考慮可能的引號包圍
+        const columns = row.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/);
+        return {
+          number: columns[0]?.replace(/"/g, '').trim() || '',
+          note: columns[1]?.replace(/"/g, '').trim() || '無備註'
+        };
+      }).filter(item => item.number !== '');
+
+      setPlates(parsedData);
+      platesRef.current = parsedData;
+      setIsDbLoading(false);
+    } catch (err) {
+      console.error(err);
+      setError("資料同步失敗，請確認試算表已「發佈到網路」並選擇 CSV 格式");
+      setIsDbLoading(false);
+    }
+  };
+
+  // 核心比對邏輯
+  const performCheck = (val) => {
+    const target = strictNormalize(convertChineseNumerals(val));
+    if (!target) return;
+    
+    setRecognizedPlate(target);
+    const found = platesRef.current.find(p => 
+      strictNormalize(p.number) === target
+    );
+    setMatchData(found || null);
+  };
+
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRecognition) {
+      recognitionRef.current = new SpeechRecognition();
+      recognitionRef.current.continuous = true; 
+      recognitionRef.current.interimResults = true;
+      recognitionRef.current.lang = 'zh-HK'; 
+
+      recognitionRef.current.onresult = (event) => {
+        let currentTranscript = '';
+        for (let i = event.resultIndex; i < event.results.length; ++i) {
+          currentTranscript += event.results[i][0].transcript;
+        }
+        setTranscript(currentTranscript);
+        lastResultRef.current = currentTranscript;
+        
+        if (event.results[event.results.length - 1].isFinal || currentTranscript.length > 2) {
+            performCheck(currentTranscript);
+        }
+      };
+      recognitionRef.current.onend = () => setIsListening(false);
+      recognitionRef.current.onerror = (event) => {
+        if (event.error !== 'aborted') setError(`辨識錯誤: ${event.error}`);
+        setIsListening(false);
+      };
+    }
+  }, []);
+
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) { console.error(err); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // 組件載入時抓取試算表資料
+  useEffect(() => {
+    fetchSheetData();
+  }, []);
+
+  const handlePressStart = (e) => {
+    if (e) e.preventDefault(); 
+    setError('');
+    setTranscript('');
+    setRecognizedPlate('');
+    setMatchData(null);
+    lastResultRef.current = '';
+    
+    try {
+      recognitionRef.current.start();
+      setIsListening(true);
+      if (navigator.vibrate) navigator.vibrate(50);
+    } catch (err) { console.error(err); }
+  };
+
+  const handlePressEnd = (e) => {
+    if (e) e.preventDefault();
+    if (!isListening) return;
+
+    setTimeout(() => {
+      if (recognitionRef.current) recognitionRef.current.stop();
+      setIsListening(false);
+      if (lastResultRef.current) performCheck(lastResultRef.current);
+    }, 400);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-900 select-none">
+      <nav className="bg-emerald-600 text-white p-4 shadow-md sticky top-0 z-50">
+        <div className="max-w-md mx-auto flex justify-between items-center">
+          <h1 className="text-xl font-bold flex items-center gap-2">
+            <Volume2 size={24} /> 粵語車牌核對 (Sheet)
+          </h1>
+          <button 
+            onClick={fetchSheetData} 
+            disabled={isDbLoading}
+            className="p-2 hover:bg-emerald-700 rounded-full transition-colors disabled:opacity-50"
+          >
+            <RefreshCw size={20} className={isDbLoading ? 'animate-spin' : ''} />
+          </button>
+        </div>
+      </nav>
+
+      <main className="max-w-md mx-auto p-4 pb-24">
+        <div className="space-y-6">
+          {/* 資料庫來源提示 */}
+          <div className="flex justify-between items-center px-2 text-[10px] text-slate-400 font-mono">
+            <div className="flex items-center gap-1">
+              <Database size={10} /> Google 試算表: {isDbLoading ? '同步中...' : `${plates.length} 筆`}
+            </div>
+            <div className="flex items-center gap-1">
+              <div className={`w-1.5 h-1.5 rounded-full ${isDbLoading ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`}></div>
+              {isDbLoading ? '更新中' : '已同步'}
+            </div>
+          </div>
+
+          {error && (
+            <div className="p-4 bg-rose-100 text-rose-700 rounded-2xl text-xs flex items-center gap-2">
+              <ShieldAlert size={16} /> {error}
+            </div>
+          )}
+
+          {/* 辨識區域 */}
+          <div className="bg-white rounded-3xl shadow-xl p-8 border-4 border-white flex flex-col items-center text-center">
+            <div className="mb-6 relative">
+              {isListening && (
+                <div className="absolute -inset-4 border-2 border-emerald-500/20 rounded-full animate-ping"></div>
+              )}
+              <button 
+                onMouseDown={handlePressStart} onMouseUp={handlePressEnd}
+                onTouchStart={handlePressStart} onTouchEnd={handlePressEnd}
+                className={`relative z-10 w-32 h-32 rounded-full flex items-center justify-center transition-all shadow-lg active:scale-90 touch-none ${isListening ? 'bg-emerald-500 text-white shadow-emerald-200' : 'bg-slate-100 text-slate-400'}`}
+              >
+                {isListening ? <Mic size={48} className="animate-pulse" /> : <MicOff size={48} />}
+              </button>
+            </div>
+            <h2 className={`text-xl font-bold mb-1 ${isListening ? 'text-emerald-600' : 'text-slate-700'}`}>
+              {isListening ? "正在聆聽粵語..." : "長按說話"}
+            </h2>
+            <p className="text-xs text-slate-400">系統將比對 Google 試算表名單</p>
+
+            {transcript && (
+              <div className="mt-6 p-4 bg-slate-50 rounded-2xl w-full border border-slate-100">
+                <p className="text-3xl font-mono font-black text-slate-800 tracking-wider">
+                  {recognizedPlate || '...'}
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* 比對結果 (包含備註) */}
+          {matchData !== null && !isListening && (
+            <div className="p-6 rounded-3xl shadow-lg border-2 bg-emerald-50 border-emerald-200 animate-in slide-in-from-bottom-4 duration-300">
+              <div className="flex justify-between items-start">
+                <div>
+                  <p className="text-xs font-bold text-emerald-600 mb-1 uppercase tracking-tighter">核對結果：已授權</p>
+                  <h2 className="text-4xl font-mono font-black text-slate-800">{matchData.number}</h2>
+                </div>
+                <div className="bg-emerald-500 p-3 rounded-2xl text-white shadow-lg"><ShieldCheck size={32} /></div>
+              </div>
+              
+              <div className="mt-6 pt-6 border-t border-emerald-100">
+                <div className="flex items-start gap-3 bg-white p-4 rounded-2xl border border-emerald-100 shadow-sm">
+                  <div className="mt-1 text-emerald-500"><FileText size={20} /></div>
+                  <div>
+                    <p className="text-[10px] text-slate-400 font-bold uppercase mb-1">備註內容</p>
+                    <p className="text-slate-700 font-bold leading-relaxed">
+                      {matchData.note || "（此車牌無備註資訊）"}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              
+              <div className="mt-4 py-3 px-4 bg-emerald-500 rounded-xl font-bold text-center text-white">
+                ✅ 准予通行
+              </div>
+            </div>
+          )}
+
+          {matchData === null && recognizedPlate && !isListening && (
+            <div className="p-6 rounded-3xl shadow-lg border-2 bg-rose-50 border-rose-200 animate-in slide-in-from-bottom-4">
+              <div className="flex justify-between items-center">
+                <div>
+                  <p className="text-xs font-bold text-rose-600 mb-1">核對結果：查無此車</p>
+                  <h2 className="text-4xl font-mono font-black text-slate-800">{recognizedPlate}</h2>
+                </div>
+                <div className="bg-rose-500 p-3 rounded-2xl text-white shadow-lg"><ShieldAlert size={32} /></div>
+              </div>
+              <p className="mt-4 text-rose-700 font-bold text-center">⚠️ 禁止通行</p>
+            </div>
+          )}
+        </div>
+      </main>
+
+      <footer className="fixed bottom-0 left-0 right-0 bg-white/90 backdrop-blur-sm border-t p-3 text-center text-[10px] text-slate-400 z-40">
+        <div className="max-w-md mx-auto flex justify-between px-4 font-mono">
+          <span>SOURCE: GOOGLE SHEETS</span>
+          <span className="flex items-center gap-1">
+            {isDbLoading ? <Loader2 size={10} className="animate-spin" /> : <RefreshCw size={10} />}
+            AUTO-SYNC ON LOAD
+          </span>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+// 簡單的 Loader 組件供 footer 使用
+function Loader2({ size, className }) {
+  return <RefreshCw size={size} className={className} />;
+}
